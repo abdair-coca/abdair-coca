@@ -44,9 +44,6 @@
 <img src="./assets/titles/stats.svg" height="58" alt="GitHub Stats"/>
 
 <div align="center">
-
-<img src="https://github-readme-activity-graph.vercel.app/graph?username=abdair-coca&bg_color=FFFFFF&color=111318&line=2563EB&point=111318&area=true&area_color=93C5FD&hide_border=true&radius=20&custom_title=Contribution%20Activity&title_color=111318" width="100%" alt="Contribution activity graph"/>
-
 <img src="https://github-profile-summary-cards.vercel.app/api/cards/stats?username=abdair-coca&theme=default" width="49%" alt="GitHub stats"/>
 <img src="https://github-profile-summary-cards.vercel.app/api/cards/most-commit-language?username=abdair-coca&theme=default" width="49%" alt="Most used languages"/>
 
