@@ -5,7 +5,7 @@
   <img src="./assets/light/header.svg" width="100%" alt="Hi, I'm Abdair Coca. Ideas that come alive. Titi the monkey waves, Bob the cardboard robot raises an arm and Jevling, a small purple creature, floats between them in front of Cerro Rico.">
 </picture></p>
 
-I'm a Software Engineering student from **Potosí, Bolivia**.<br>
+I'm an AI/ML Engineering student from **Potosí, Bolivia**.<br>
 I build robots, AI creatures and apps with a personality, because code is a craft and it should be fun.
 
 <a href="https://www.linkedin.com/in/abdair-coca-18113b259"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/dark/button-linkedin.svg"><img src="./assets/light/button-linkedin.svg" height="46" alt="LinkedIn"></picture></a>
