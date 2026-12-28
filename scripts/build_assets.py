@@ -1,447 +1,290 @@
 #!/usr/bin/env python3
-"""Generates the cartoon-style animated SVGs used by the profile README.
+"""Generates the SVGs of the profile README, one set for GitHub's light mode and one for dark.
 
 Run from the repo root:
-    pip install fonttools brotli
+    pip install fonttools brotli uharfbuzz
     python3 scripts/build_assets.py
 
-Edit PROJECTS / PROFILE below and re-run. Fonts (Fredoka, JetBrains Mono — SIL OFL)
-are subset and embedded in every SVG, so they look the same everywhere.
+Edit PROJECTS / TOOLBOX below and re-run. The characters live in characters.py.
+Text is drawn as Nunito outlines (SIL OFL): GitHub shows these files as images, where an
+embedded font can still be loading when the image is painted, leaving the text blank.
 """
-import base64
 import io
-import math
 import re
-from html import escape, unescape
+import shutil
+from functools import lru_cache
+from html import escape
 from pathlib import Path
 
-from fontTools.subset import Options, Subsetter
+import uharfbuzz as hb
+from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.ttLib import TTFont
+
+from characters import CSS, bob, jevling, pill, titi
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "assets"
 FONTS = Path(__file__).resolve().parent / "fonts"
 
-# ── Palette: flat cartoon in blue · white · black ─────────────────────────────
-INK = "#111318"
-WHITE = "#FFFFFF"
-ICE = "#DBEAFE"
-SKY = "#93C5FD"
-BLUE2 = "#3B82F6"
-BLUE = "#2563EB"
-NAVY = "#1E3A8A"
-SLATE = "#334155"
+# ── Palette: Titi's cream, yellow and ink ─────────────────────────────────────
+INK, CREAM, WHITE = "#1A1A2E", "#FFFBF0", "#FFFFFF"
+YELLOW, CORAL = "#FFD93D", "#FF6B35"
 
-F = "font-family=\"Fredoka, 'Comic Sans MS', sans-serif\""
-M = "font-family=\"JetBrainsMono, Consolas, monospace\""
-
-FONT_FILES = {
-    ("Fredoka", 500): "fredoka-latin-500-normal.woff",
-    ("Fredoka", 600): "fredoka-latin-600-normal.woff",
-    ("Fredoka", 700): "fredoka-latin-700-normal.woff",
-    ("JetBrainsMono", 500): "jetbrains-mono-latin-500-normal.woff",
-    ("JetBrainsMono", 700): "jetbrains-mono-latin-700-normal.woff",
+THEMES = {
+    "light": dict(
+        panel="#FFF4D2", hill="#FFC9A8", hillFar="#FFDDBF", ground=YELLOW,
+        text=INK, edge=INK, chip=WHITE, shadow=0.16,
+        badge=INK, badgeText=WHITE, box=WHITE, boxEdge=INK, boxText=CORAL,
+    ),
+    "dark": dict(
+        panel="#23264D", hill="#4A3F7A", hillFar="#363567", ground="#3B4180",
+        text=CREAM, edge="#4A5199", chip="#343970", shadow=0.3,
+        badge=CREAM, badgeText=INK, box=YELLOW, boxEdge="#12142B", boxText=INK,
+    ),
 }
 
+# band: card background in light and dark mode
 PROJECTS = [
-    dict(repo="Titi_Edu", band=SKY, art="book",
-         desc="A learning social network with courses, gamification and certificates, powered by Neo4j + PostgreSQL.",
-         tags=["JavaScript", "Neo4j", "PostgreSQL"]),
-    dict(repo="Robotsito", band=BLUE, art="robot",
-         desc="Meet Bob: a fair robot that recognizes faces, follows you with its head, shows emotions on an OLED and chats by voice.",
-         tags=["Python", "ESP32", "MediaPipe", "Groq"]),
-    dict(repo="JevCharacter", band=ICE, art="blob",
-         desc="JEVLING: a tiny digital creature that watches your cursor, touch and activity, and turns it into AI-driven behavior.",
-         tags=["TypeScript", "React", "XState", "AI"]),
-    dict(repo="explicador", band=NAVY, art="diagram",
-         desc="A Claude Code plugin that explains any codebase with animated, interactive diagrams, one scene at a time.",
-         tags=["TypeScript", "Node.js", "Claude Code"]),
+    dict(file="titi", name="Titi", tagline="Learning is better together.", art="titi", band=("#CFE6FF", "#1F3D66"), wide=True),
+    dict(file="bob", name="Bob", art="bob", band=("#C9F0DA", "#1D4B41")),
+    dict(file="jevling", name="Jevling", art="jevling", band=("#FFE98F", "#DDAF2C")),
+    dict(file="escenario", name="Escenario", art="stage", band=("#FFD6C4", "#5E322C")),
+    dict(file="explicador", name="Explicador", art="diagram", band=("#E4DBFF", "#372F6E")),
 ]
 
-WHOAMI = "Abdair Coca, I build robots, AI creatures & apps"
-PROFILE = [
-    ("name", "Abdair Coca"),
-    ("from", "Potosí, Bolivia"),
-    ("role", "Software Engineering Student"),
-    ("loves", "[ robots, AI agents, machine learning ]"),
-    ("builds", "Robot Bob, JEVLING, Titi_Edu & more"),
-    ("motto", '"Code is a craft, and it should be fun."'),
+TOOLBOX = [
+    ("Languages", ["Python", "TypeScript", "JavaScript", "PHP"]),
+    ("Web", ["React", "Node.js", "Tailwind", "Laravel"]),
+    ("Data", ["PostgreSQL", "Neo4j", "Supabase"]),
+    ("Robots", ["ESP32", "Arduino", "MediaPipe"]),
+    ("Ship", ["Docker", "Vercel", "Git"]),
 ]
-CURRENTLY = "llm-agents/    machine-learning/"
+
+SECTIONS = {"projects": "Projects", "toolbox": "Toolbox"}
+BUTTONS = {"linkedin": "LinkedIn", "instagram": "Instagram"}
 
 
-# ── Font embedding ────────────────────────────────────────────────────────────
-def font_css(body):
-    text = unescape("".join(re.findall(r">([^<>]+)<", body)))
-    chars = set(text) | set(" ")
-    css = []
-    for (family, weight), fname in FONT_FILES.items():
-        if f"font-family=\"{family}" not in body:
-            continue
-        font = TTFont(FONTS / fname)
-        opts = Options()
-        opts.flavor = "woff2"
-        opts.layout_features = ["kern", "liga"]
-        sub = Subsetter(opts)
-        sub.populate(text="".join(sorted(chars)))
-        sub.subset(font)
-        buf = io.BytesIO()
-        font.flavor = "woff2"
-        font.save(buf)
-        b64 = base64.b64encode(buf.getvalue()).decode()
-        css.append(f"@font-face{{font-family:{family};font-weight:{weight};src:url(data:font/woff2;base64,{b64}) format('woff2')}}")
-    return "<style>" + "".join(css) + "</style>"
+# ── SVG and text ──────────────────────────────────────────────────────────────
+@lru_cache
+def load_font(weight):
+    font = TTFont(FONTS / f"nunito-latin-{weight}-normal.woff2")
+    font.flavor = None
+    buf = io.BytesIO()
+    font.save(buf)
+    return font, font.getGlyphSet(), hb.Font(hb.Face(buf.getvalue()))
+
+
+def shape(txt, weight):
+    """Glyph names and advances with kerning, in font units, plus the units per em."""
+    font, _, hb_font = load_font(weight)
+    buf = hb.Buffer()
+    buf.add_str(txt)
+    buf.guess_segment_properties()
+    hb.shape(hb_font, buf, {"kern": True, "liga": False})
+    order = font.getGlyphOrder()
+    return [(order[i.codepoint], p.x_advance) for i, p in zip(buf.glyph_infos, buf.glyph_positions)], font["head"].unitsPerEm
+
+
+def text_width(txt, size, weight=900, spacing=0):
+    glyphs, upem = shape(txt, weight)
+    return sum(adv for _, adv in glyphs) * size / upem + spacing * (len(glyphs) - 1)
+
+
+def text(x, y, txt, size, fill, weight=900, anchor="start", spacing=0):
+    """Each letter is a <use> of a glyph that svg() defines once per file."""
+    glyphs, upem = shape(txt, weight)
+    k = size / upem
+    if anchor == "middle":
+        x -= text_width(txt, size, weight, spacing) / 2
+    uses, pos = [], 0
+    for name, advance in glyphs:
+        if name != "space":
+            uses.append(f'<use href="#{name}-{weight}" x="{pos:.0f}"/>')
+        pos += advance + spacing / k
+    return f'<g fill="{fill}" transform="translate({x:.2f} {y:.2f}) scale({k:.5f} {-k:.5f})">{"".join(uses)}</g>'
+
+
+def glyph_defs(body):
+    out = []
+    for name, weight in sorted(set(re.findall(r'href="#([\w.]+)-(\d+)"', body))):
+        glyph_set = load_font(int(weight))[1]
+        pen = SVGPathPen(glyph_set)
+        glyph_set[name].draw(pen)
+        out.append(f'<path id="{name}-{weight}" d="{pen.getCommands()}"/>')
+    return f"<defs>{''.join(out)}</defs>" if out else ""
+
+
+def character_css(body):
+    """Only the rules this drawing uses."""
+    used = set(re.findall(r'class="([\w-]+)"', body))
+    keep = []
+    for line in CSS.strip().splitlines():
+        m = re.match(r"(?:\.|@keyframes )([\w-]+)\{", line)
+        if (m and m[1] in used) or (line.startswith("@media") and used):
+            keep.append(line)
+    return f"<style>{''.join(keep)}</style>" if keep else ""
 
 
 def svg(w, h, body, title):
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
-            f'role="img" aria-label="{escape(title)}">\n<title>{escape(title)}</title>\n'
-            f'{font_css(body)}\n{body}\n</svg>\n')
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" role="img" aria-label="{escape(title)}">'
+            f"<title>{escape(title)}</title>{character_css(body)}{glyph_defs(body)}{body}</svg>\n")
 
 
-# ── Cartoon helpers ───────────────────────────────────────────────────────────
-def sticker(x, y, w, h, r, fill, shadow=8, sw=5, extra=""):
-    s = f'<rect x="{x + shadow}" y="{y + shadow}" width="{w}" height="{h}" rx="{r}" fill="{INK}"/>' if shadow else ""
-    return s + f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{r}" fill="{fill}" stroke="{INK}" stroke-width="{sw}" {extra}/>'
+def place(x, y, scale, body):
+    return f'<g transform="translate({x} {y}) scale({scale})">{body}</g>'
 
 
-def otext(x, y, txt, size, fill=WHITE, sw=9, shadow=6, weight=700, anchor="start", extra=""):
-    """Comic-style text: thick ink outline plus a hard drop shadow."""
-    common = f'{F} font-size="{size}" font-weight="{weight}" text-anchor="{anchor}" stroke-linejoin="round" paint-order="stroke" {extra}'
-    out = ""
-    if shadow:
-        out += f'<text x="{x + shadow}" y="{y + shadow}" {common} fill="{INK}" stroke="{INK}" stroke-width="{sw}">{escape(txt)}</text>'
-    out += f'<text x="{x}" y="{y}" {common} fill="{fill}" stroke="{INK}" stroke-width="{sw}">{escape(txt)}</text>'
-    return out
+def panel(uid, w, h, t, fill, inside, radius=40, drop=12):
+    """Framed card: a coloured scene, a thick edge and a hard shadow below."""
+    box = f'x="4" y="4" width="{w - 8}" height="{h - 8 - drop}" rx="{radius}"'
+    return (f'<rect x="4" y="{4 + drop}" width="{w - 8}" height="{h - 8 - drop}" rx="{radius}" fill="{t["edge"]}"/>'
+            f'<clipPath id="{uid}"><rect {box}/></clipPath><g clip-path="url(#{uid})"><rect width="{w}" height="{h}" fill="{fill}"/>{inside}</g>'
+            f'<rect {box} fill="none" stroke="{t["edge"]}" stroke-width="6"/>')
 
 
-def halftone(pid, color=WHITE, opacity=0.14, step=22, r=3):
-    return (f'<pattern id="{pid}" width="{step}" height="{step}" patternUnits="userSpaceOnUse">'
-            f'<circle cx="{step / 2}" cy="{step / 2}" r="{r}" fill="{color}" fill-opacity="{opacity}"/></pattern>')
+def hill(x0, peak_x, peak_y, x1, base, fill):
+    """Cerro Rico, the mountain above Potosí: a triangle with round corners."""
+    return f'<path d="M{x0} {base} L{peak_x} {peak_y} L{x1} {base}Z" fill="{fill}" stroke="{fill}" stroke-width="60" stroke-linejoin="round"/>'
 
 
-def star(x, y, s, fill=WHITE, delay=0.0):
-    d = f"M0 {-s} Q{s * .18} {-s * .18} {s} 0 Q{s * .18} {s * .18} 0 {s} Q{-s * .18} {s * .18} {-s} 0 Q{-s * .18} {-s * .18} 0 {-s}Z"
-    return (f'<g transform="translate({x} {y})"><g><path d="{d}" fill="{fill}" stroke="{INK}" stroke-width="3" stroke-linejoin="round"/>'
-            f'<animateTransform attributeName="transform" type="scale" values="1;0.55;1" dur="1.6s" begin="{delay}s" repeatCount="indefinite"/></g></g>')
+# ── Header and footer ─────────────────────────────────────────────────────────
+def header(t):
+    w, h = 1280, 500
+    scene = (hill(860, 1120, 208, 1400, 440, t["hillFar"]) + hill(560, 838, 118, 1110, 440, t["hill"])
+             + f'<rect y="410" width="{w}" height="100" fill="{t["ground"]}"/>')
+    body = panel("p", w, h, t, t["panel"], scene)
+    body += pill(64, 46, 164, 64, 32, t["badge"]) + text(146, 90, "Hi, I'm", 36, t["badgeText"], anchor="middle")
+    body += text(60, 212, "Abdair Coca", 100, t["text"], spacing=-2)
+    body += text(64, 310, "Ideas that", 52, t["text"])
+    body += ('<g transform="rotate(-3 486 296)">' + pill(332, 262, 308, 76, 20, t["boxEdge"])
+             + pill(332, 254, 308, 76, 20, t["box"], f'stroke="{t["boxEdge"]}" stroke-width="5"')
+             + text(486, 309, "come alive.", 50, t["boxText"], anchor="middle") + "</g>")
+    body += place(1112, 440, .62, bob("b", look=(-.7, -1), head=-7, arm_right=-122, opacity=t["shadow"]))
+    body += place(812, 446, .66, titi("wave", "t", t["shadow"]))
+    body += place(954, 166, .6, jevling("j", "lean", "wide", look=(-.8, .1), tilt=-8, lift=0, ground=False))
+    return svg(w, h, body, "Hi, I'm Abdair Coca. Ideas that come alive.")
 
 
-def cloud(x, y, s=1.0, dx=30, dur=9):
-    circles = [(0, 0, 34), (38, -14, 42), (82, 0, 32), (40, 12, 30)]
-    outline = "".join(f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="{INK}" stroke="{INK}" stroke-width="10"/>' for cx, cy, r in circles)
-    fill = "".join(f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="{WHITE}"/>' for cx, cy, r in circles)
-    return (f'<g transform="translate({x} {y}) scale({s})"><g>{outline}{fill}'
-            f'<animateTransform attributeName="transform" type="translate" values="0 0;{dx} 0;0 0" dur="{dur}s" repeatCount="indefinite"/></g></g>')
-
-
-def burst(cx, cy, r1, r2, n=22, fill=SKY):
-    pts = []
-    for k in range(n * 2):
-        a = math.pi * k / n
-        r = r1 if k % 2 == 0 else r2
-        pts.append(f"{r * math.cos(a):.1f},{r * math.sin(a):.1f}")
-    return (f'<g transform="translate({cx} {cy})"><polygon points="{" ".join(pts)}" fill="{fill}" stroke="{INK}" stroke-width="5" stroke-linejoin="round">'
-            f'<animateTransform attributeName="transform" type="rotate" from="0" to="360" dur="40s" repeatCount="indefinite"/></polygon></g>')
-
-
-def limb(d, color, w=22):
-    return (f'<path d="{d}" fill="none" stroke="{INK}" stroke-width="{w}" stroke-linecap="round"/>'
-            f'<path d="{d}" fill="none" stroke="{color}" stroke-width="{w - 10}" stroke-linecap="round"/>')
-
-
-def robot_head(blink_begin=0.0):
-    """Robot Bob's head, centered on (0, -70). Antenna bulb + blinking OLED eyes."""
-    return f'''<line x1="0" y1="-125" x2="0" y2="-150" stroke="{INK}" stroke-width="6" stroke-linecap="round"/>
-<circle cx="0" cy="-158" r="12" fill="{SKY}" stroke="{INK}" stroke-width="5"><animate attributeName="fill" values="{SKY};{WHITE};{SKY}" dur="1.2s" repeatCount="indefinite"/></circle>
-<rect x="-92" y="-92" width="22" height="40" rx="8" fill="{BLUE2}" stroke="{INK}" stroke-width="5"/>
-<rect x="70" y="-92" width="22" height="40" rx="8" fill="{BLUE2}" stroke="{INK}" stroke-width="5"/>
-<rect x="-76" y="-125" width="152" height="112" rx="30" fill="{WHITE}" stroke="{INK}" stroke-width="6"/>
-<rect x="-56" y="-106" width="112" height="74" rx="20" fill="{NAVY}" stroke="{INK}" stroke-width="5"/>
-<g fill="{SKY}"><rect x="-34" y="-86" width="20" height="28" rx="10"><animate attributeName="height" values="28;28;3;28" keyTimes="0;0.9;0.95;1" dur="3.5s" begin="{blink_begin}s" repeatCount="indefinite"/><animate attributeName="y" values="-86;-86;-73;-86" keyTimes="0;0.9;0.95;1" dur="3.5s" begin="{blink_begin}s" repeatCount="indefinite"/></rect>
-<rect x="14" y="-86" width="20" height="28" rx="10"><animate attributeName="height" values="28;28;3;28" keyTimes="0;0.9;0.95;1" dur="3.5s" begin="{blink_begin}s" repeatCount="indefinite"/><animate attributeName="y" values="-86;-86;-73;-86" keyTimes="0;0.9;0.95;1" dur="3.5s" begin="{blink_begin}s" repeatCount="indefinite"/></rect></g>
-<path d="M-14 -48 Q0 -38 14 -48" fill="none" stroke="{SKY}" stroke-width="5" stroke-linecap="round"/>'''
-
-
-def robot(x, y, s=1.0, wave=True):
-    """Full Robot Bob, feet at about y+130. Bounces and waves."""
-    arm = limb("M58 22 Q92 0 98 -34", WHITE)
-    hand = f'<circle cx="99" cy="-42" r="16" fill="{WHITE}" stroke="{INK}" stroke-width="5"/>'
-    wave_anim = ('<animateTransform attributeName="transform" type="rotate" values="0 58 22;-22 58 22;0 58 22;-22 58 22;0 58 22" '
-                 'dur="1.6s" repeatCount="indefinite"/>') if wave else ""
-    return f'''<g transform="translate({x} {y}) scale({s})">
-<ellipse cx="0" cy="138" rx="70" ry="10" fill="{INK}" fill-opacity="0.25"><animate attributeName="rx" values="70;58;70" dur="1.2s" repeatCount="indefinite"/></ellipse>
-<g><animateTransform attributeName="transform" type="translate" values="0 0;0 -10;0 0" dur="1.2s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.4 0 0.6 1;0.4 0 0.6 1"/>
-{limb("M-24 92 L-26 122", NAVY, 24)}{limb("M24 92 L26 122", NAVY, 24)}
-<ellipse cx="-30" cy="126" rx="20" ry="11" fill="{INK}"/><ellipse cx="30" cy="126" rx="20" ry="11" fill="{INK}"/>
-{limb("M-58 22 Q-88 50 -84 86", WHITE)}<circle cx="-84" cy="92" r="15" fill="{WHITE}" stroke="{INK}" stroke-width="5"/>
-<g>{arm}{hand}{wave_anim}</g>
-<rect x="-12" y="-16" width="24" height="20" fill="{BLUE2}" stroke="{INK}" stroke-width="5"/>
-<rect x="-62" y="0" width="124" height="98" rx="26" fill="{BLUE}" stroke="{INK}" stroke-width="6"/>
-<circle cx="0" cy="48" r="22" fill="{WHITE}" stroke="{INK}" stroke-width="5"/>
-<g transform="translate(0 49)"><path d="M0 9 C-14 0 -12 -12 -5 -12 C-2 -12 0 -9 0 -7 C0 -9 2 -12 5 -12 C12 -12 14 0 0 9Z" fill="{BLUE}" stroke="{INK}" stroke-width="3" stroke-linejoin="round"><animateTransform attributeName="transform" type="scale" values="1;1.25;1" dur="0.9s" repeatCount="indefinite"/></path></g>
-{robot_head()}
-</g></g>'''
-
-
-def blob(x, y, s=1.0, look=True, cursor=False):
-    """A tiny round creature with big eyes that look around (JEVLING-style)."""
-    look_vals = "0 0;7 -3;7 -3;-7 2;-7 2;0 4;0 0"
-    pupils = (f'<animateTransform attributeName="transform" type="translate" values="{look_vals}" '
-              f'keyTimes="0;0.15;0.35;0.5;0.7;0.85;1" dur="5s" repeatCount="indefinite"/>') if look else ""
-    cur = ""
-    if cursor:
-        cur = (f'<g><path d="M0 0 L0 30 L8 23 L14 36 L20 33 L14 21 L25 21 Z" fill="{WHITE}" stroke="{INK}" stroke-width="3.5" stroke-linejoin="round"/>'
-               f'<animateTransform attributeName="transform" type="translate" values="40 -60;105 -80;105 -80;-120 -40;-120 -40;10 30;40 -60" '
-               f'keyTimes="0;0.15;0.35;0.5;0.7;0.85;1" dur="5s" repeatCount="indefinite"/></g>')
-    return f'''<g transform="translate({x} {y}) scale({s})">
-<ellipse cx="0" cy="52" rx="56" ry="9" fill="{INK}" fill-opacity="0.25"/>
-<g><animateTransform attributeName="transform" type="scale" values="1 1;1.06 0.94;0.97 1.04;1 1" keyTimes="0;0.3;0.6;1" dur="1.4s" repeatCount="indefinite" additive="sum"/>
-<ellipse cx="-24" cy="48" rx="14" ry="8" fill="{INK}"/><ellipse cx="24" cy="48" rx="14" ry="8" fill="{INK}"/>
-<path d="M-62 20 C-66 -30 -36 -62 0 -62 C36 -62 66 -30 62 20 C58 46 -58 46 -62 20Z" fill="{SKY}" stroke="{INK}" stroke-width="6"/>
-<path d="M-18 -66 Q-14 -84 -2 -78" fill="none" stroke="{INK}" stroke-width="5" stroke-linecap="round"/>
-<ellipse cx="-22" cy="-10" rx="20" ry="24" fill="{WHITE}" stroke="{INK}" stroke-width="5"/>
-<ellipse cx="22" cy="-10" rx="20" ry="24" fill="{WHITE}" stroke="{INK}" stroke-width="5"/>
-<g><circle cx="-20" cy="-6" r="10" fill="{INK}"/><circle cx="24" cy="-6" r="10" fill="{INK}"/>
-<circle cx="-16" cy="-10" r="3.5" fill="{WHITE}"/><circle cx="28" cy="-10" r="3.5" fill="{WHITE}"/>{pupils}</g>
-<ellipse cx="-42" cy="16" rx="8" ry="5" fill="{BLUE2}" fill-opacity="0.6"/><ellipse cx="42" cy="16" rx="8" ry="5" fill="{BLUE2}" fill-opacity="0.6"/>
-<path d="M-8 22 Q0 30 8 22" fill="none" stroke="{INK}" stroke-width="4.5" stroke-linecap="round"/>
-</g>{cur}</g>'''
-
-
-def book_art():
-    return f'''<g><animateTransform attributeName="transform" type="translate" values="0 0;0 -4;0 0" dur="2.4s" repeatCount="indefinite"/>
-<path d="M0 10 Q-44 -6 -92 6 L-92 52 Q-44 40 0 56Z" fill="{WHITE}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>
-<path d="M0 10 Q44 -6 92 6 L92 52 Q44 40 0 56Z" fill="{WHITE}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>
-<path d="M-74 20 Q-44 12 -16 22 M-74 34 Q-44 26 -16 36 M16 22 Q44 12 74 20 M16 36 Q44 26 74 34" fill="none" stroke="{SKY}" stroke-width="4" stroke-linecap="round"/></g>
-<g><animateTransform attributeName="transform" type="translate" values="0 0;0 -12;0 0" dur="2.4s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.4 0 0.6 1;0.4 0 0.6 1"/>
-<path d="M-30 -36 L-30 -16 Q0 -4 30 -16 L30 -36Z" fill="{NAVY}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>
-<polygon points="0,-70 70,-46 0,-22 -70,-46" fill="{BLUE}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>
-<g><path d="M0 -46 L44 -36 L44 -8" fill="none" stroke="{INK}" stroke-width="4" stroke-linecap="round"/><circle cx="44" cy="-4" r="7" fill="{WHITE}" stroke="{INK}" stroke-width="4"/>
-<animateTransform attributeName="transform" type="rotate" values="-6 0 -46;6 0 -46;-6 0 -46" dur="1.6s" repeatCount="indefinite"/></g></g>'''
-
-
-def robot_art():
-    waves = "".join(
-        f'<path d="M{100 + k * 16} {-82 - k * 10} Q{116 + k * 22} -62 {100 + k * 16} {-42 + k * 10}" fill="none" stroke="{WHITE}" stroke-width="5" stroke-linecap="round" opacity="0">'
-        f'<animate attributeName="opacity" values="0;1;0" dur="1.5s" begin="{k * 0.25}s" repeatCount="indefinite"/></path>' for k in range(3))
-    bracket = (f'<g fill="none" stroke="{WHITE}" stroke-width="5" stroke-linecap="round">'
-               f'<path d="M-150 -96 V-112 H-134 M-102 -112 H-86 V-96 M-86 -50 V-34 H-102 M-134 -34 H-150 V-50"/>'
-               f'<circle cx="-118" cy="-80" r="10"/><path d="M-134 -46 Q-118 -62 -102 -46"/>'
-               f'<animate attributeName="opacity" values="1;0.3;1" dur="1.2s" repeatCount="indefinite"/></g>')
-    return (f'<g transform="translate(0 70) scale(0.82)"><g>{robot_head(0.4)}'
-            f'<animateTransform attributeName="transform" type="translate" values="-10 0;10 0;-10 0" dur="3s" repeatCount="indefinite"/></g>{waves}{bracket}</g>')
-
-
-def diagram_art():
-    boxes = [(-130, -40), (-30, 0), (70, -40)]
-    out = (f'<path d="M-82 -18 C-70 18 -50 22 -36 22" fill="none" stroke="{WHITE}" stroke-width="5" stroke-dasharray="2 10" stroke-linecap="round"/>'
-           f'<path d="M46 22 C66 22 80 10 90 -12" fill="none" stroke="{WHITE}" stroke-width="5" stroke-dasharray="2 10" stroke-linecap="round"/>')
-    for k, (bx, by) in enumerate(boxes):
-        out += f'<rect x="{bx}" y="{by}" width="76" height="48" rx="12" fill="{WHITE if k != 1 else SKY}" stroke="{INK}" stroke-width="5"/>'
-        out += f'<rect x="{bx + 12}" y="{by + 14}" width="44" height="7" rx="3.5" fill="{INK}" fill-opacity="0.75"/><rect x="{bx + 12}" y="{by + 28}" width="30" height="7" rx="3.5" fill="{BLUE2}"/>'
-    out += (f'<circle r="9" fill="{SKY}" stroke="{INK}" stroke-width="4"><animateMotion dur="2.4s" repeatCount="indefinite" '
-            f'path="M-82 -18 C-70 18 -50 22 -36 22 L46 22 C66 22 80 10 90 -12"/></circle>')
-    out += (f'<g transform="translate(0 -62)"><circle r="22" fill="{WHITE}" stroke="{INK}" stroke-width="5"/>'
-            f'<path d="M-6 -11 L12 0 L-6 11Z" fill="{BLUE}" stroke="{INK}" stroke-width="3.5" stroke-linejoin="round"/>'
-            f'<animateTransform attributeName="transform" type="translate" values="0 -62;0 -68;0 -62" dur="1.6s" repeatCount="indefinite"/></g>')
-    return out
-
-
-ART = {"book": book_art, "robot": robot_art, "blob": lambda: blob(0, 4, 0.85, cursor=True), "diagram": diagram_art}
-
-
-# ── Header ────────────────────────────────────────────────────────────────────
-def header():
-    W, H, PAD = 1200, 420, 12
-    title = otext(64, 200, "Abdair Coca", 104, sw=12, shadow=8)
-    chips, cx = [], 64
-    for label, fill in [("Robots", WHITE), ("AI agents", WHITE), ("Web apps", WHITE), ("Potosí, Bolivia", SKY)]:
-        w = len(label) * 12.5 + 44
-        chips.append(sticker(cx, 300, w, 46, 23, fill, shadow=5, sw=4) +
-                     f'<text x="{cx + w / 2}" y="331" text-anchor="middle" {F} font-weight="600" font-size="22" fill="{INK}">{escape(label)}</text>')
-        cx += w + 16
-    body = f'''<defs><clipPath id="frame"><rect width="{W}" height="{H}" rx="30"/></clipPath>{halftone("dots")}</defs>
-<rect x="{PAD}" y="{PAD}" width="{W}" height="{H}" rx="30" fill="{INK}"/>
-<g clip-path="url(#frame)">
-  <rect width="{W}" height="{H}" fill="{BLUE}"/><rect width="{W}" height="{H}" fill="url(#dots)"/>
-  {cloud(560, 70, 0.8, 40, 11)}{cloud(150, 418, 0.9, -30, 9)}{cloud(1080, 380, 0.7, -25, 8)}
-  {burst(965, 232, 180, 146)}
-  <circle cx="965" cy="232" r="120" fill="{WHITE}" stroke="{INK}" stroke-width="5"/>
-  {robot(965, 248, 0.92)}
-</g>
-<rect width="{W}" height="{H}" rx="30" fill="none" stroke="{INK}" stroke-width="6"/>
-<g><animateTransform attributeName="transform" type="rotate" values="-3 1110 70;3 1110 70;-3 1110 70" dur="2s" repeatCount="indefinite"/>
-  <path d="M1040 40 H1176 Q1188 40 1188 52 V92 Q1188 104 1176 104 H1080 L1060 124 L1064 104 H1040 Q1028 104 1028 92 V52 Q1028 40 1040 40Z" fill="{WHITE}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>
-  <text x="1108" y="81" text-anchor="middle" {F} font-weight="700" font-size="25" fill="{INK}">beep boop!</text></g>
-<g transform="rotate(-4 160 72)">{sticker(64, 48, 236, 50, 25, WHITE, shadow=5, sw=4)}
-  <text x="182" y="82" text-anchor="middle" {F} font-weight="700" font-size="24" fill="{INK}">HI THERE, I'M</text></g>
-<g><animateTransform attributeName="transform" type="translate" values="0 -30;0 6;0 0" keyTimes="0;0.7;1" dur="0.7s" fill="freeze"/>{title}</g>
-<text x="68" y="264" {F} font-weight="600" font-size="31" fill="{WHITE}" stroke="{INK}" stroke-width="6" paint-order="stroke" stroke-linejoin="round">Software Engineering Student</text>
-{"".join(chips)}
-{star(720, 210, 16, WHITE, 0)}{star(760, 70, 12, SKY, 0.5)}{star(1150, 300, 14, WHITE, 0.9)}{star(700, 360, 10, WHITE, 1.2)}'''
-    return svg(W + PAD, H + PAD, body, "Hi there, I'm Abdair Coca, Software Engineering Student")
-
-
-# ── Terminal ("about me") ─────────────────────────────────────────────────────
-def terminal():
-    W, PAD, TOP_SPACE = 1200, 12, 70
-    LH, FS, X0 = 34, 21, 48
-    CH = FS * 0.6  # JetBrains Mono advance = 600/1000 em
-    prompt = "abdair@potosi:~$ "
-    lines = [("cmd", "whoami"), ("out", WHOAMI), ("blank", None), ("cmd", "cat profile.yml")]
-    lines += [("kv", kv) for kv in PROFILE]
-    lines += [("blank", None), ("cmd", "ls ./currently-learning"), ("out2", CURRENTLY), ("blank", None), ("end", None)]
-    BAR = 60
-    y0 = TOP_SPACE + BAR + 52
-    H = TOP_SPACE + BAR + 40 + LH * len(lines)
-    win_h = H - TOP_SPACE
-
-    body = [f'''<defs><clipPath id="win"><rect x="0" y="{TOP_SPACE}" width="{W}" height="{win_h}" rx="24"/></clipPath>{halftone("tdots", BLUE, 0.06, 26, 2.5)}</defs>
-<rect x="{PAD}" y="{TOP_SPACE + PAD}" width="{W}" height="{win_h}" rx="24" fill="{INK}"/>
-<g clip-path="url(#win)"><rect y="{TOP_SPACE}" width="{W}" height="{win_h}" fill="{WHITE}"/><rect y="{TOP_SPACE}" width="{W}" height="{win_h}" fill="url(#tdots)"/>
-<rect y="{TOP_SPACE}" width="{W}" height="{BAR}" fill="{BLUE}"/><rect y="{TOP_SPACE + BAR - 3}" width="{W}" height="6" fill="{INK}"/></g>
-<rect x="0" y="{TOP_SPACE}" width="{W}" height="{win_h}" rx="24" fill="none" stroke="{INK}" stroke-width="6"/>
-<circle cx="40" cy="{TOP_SPACE + 30}" r="11" fill="{WHITE}" stroke="{INK}" stroke-width="4"/><circle cx="72" cy="{TOP_SPACE + 30}" r="11" fill="{SKY}" stroke="{INK}" stroke-width="4"/><circle cx="104" cy="{TOP_SPACE + 30}" r="11" fill="{NAVY}" stroke="{INK}" stroke-width="4"/>
-<text x="{W / 2}" y="{TOP_SPACE + 39}" text-anchor="middle" {F} font-weight="700" font-size="25" fill="{WHITE}" stroke="{INK}" stroke-width="6" paint-order="stroke" stroke-linejoin="round">about-me.sh</text>
-{blob(1040, TOP_SPACE - 18, 0.62)}
-<g {M} font-size="{FS}" font-weight="500">''']
-
-    t = 0.4
-    for i, (kind, payload) in enumerate(lines):
-        y = y0 + i * LH
-        if kind == "blank":
-            continue
-        if kind in ("cmd", "end"):
-            body.append(f'<g opacity="0"><set attributeName="opacity" to="1" begin="{t:.2f}s" fill="freeze"/>'
-                        f'<text x="{X0}" y="{y}"><tspan fill="{BLUE}" font-weight="700">abdair@potosi</tspan><tspan fill="{INK}">:~$</tspan></text></g>')
-            t += 0.3
-            px = X0 + len(prompt) * CH
-            if kind == "end":
-                body.append(f'<rect x="{px:.0f}" y="{y - FS + 2}" width="{CH:.0f}" height="{FS + 4}" rx="2" fill="{BLUE}" opacity="0">'
-                            f'<animate attributeName="opacity" values="1;1;0;0" keyTimes="0;0.5;0.5;1" dur="1s" begin="{t:.2f}s" repeatCount="indefinite"/></rect>')
-                continue
-            n = len(payload)
-            dur = max(0.4, n * 0.065)
-            steps = ";".join(f"{k * CH:.1f}" for k in range(n + 1))
-            body.append(f'<clipPath id="type{i}"><rect x="{px:.1f}" y="{y - FS - 6}" height="{LH}" width="0">'
-                        f'<animate attributeName="width" values="{steps}" begin="{t:.2f}s" dur="{dur:.2f}s" calcMode="discrete" fill="freeze"/></rect></clipPath>')
-            body.append(f'<text x="{px:.1f}" y="{y}" fill="{INK}" clip-path="url(#type{i})">{escape(payload)}</text>')
-            t += dur + 0.3
-        elif kind in ("out", "out2"):
-            color = SLATE if kind == "out" else BLUE
-            body.append(f'<text x="{X0}" y="{y}" fill="{color}" opacity="0" style="white-space:pre">{escape(payload).replace("  ", "&#160; ")}'
-                        f'<animate attributeName="opacity" from="0" to="1" begin="{t:.2f}s" dur="0.25s" fill="freeze"/></text>')
-            t += 0.3
-        elif kind == "kv":
-            k, v = payload
-            body.append(f'<text x="{X0}" y="{y}" opacity="0"><tspan fill="{BLUE}" font-weight="700">{escape(k)}:</tspan>'
-                        f'<tspan x="{X0 + 9 * CH:.1f}" fill="{INK}">{escape(v)}</tspan>'
-                        f'<animate attributeName="opacity" from="0" to="1" begin="{t:.2f}s" dur="0.25s" fill="freeze"/></text>')
-            t += 0.15
-    body.append("</g>")
-    return svg(W + PAD, H + PAD, "\n".join(body), "About me: " + WHOAMI)
+def footer(t):
+    w, h = 1280, 330
+    scene = (hill(-120, 150, 120, 420, 300, t["hillFar"]) + hill(860, 1110, 90, 1380, 300, t["hill"])
+             + f'<rect y="262" width="{w}" height="80" fill="{t["ground"]}"/>')
+    body = panel("p", w, h, t, t["panel"], scene)
+    body += text(640, 130, "Thanks for stopping by!", 60, t["text"], anchor="middle")
+    body += text(640, 188, "Let's build something fun together.", 32, t["text"], weight=700, anchor="middle")
+    body += place(154, 284, .46, bob("b", look=(.9, .1), head=-4, opacity=t["shadow"]))
+    body += place(1130, 286, .46, titi("sit", "t", t["shadow"]))
+    body += place(972, 284, .42, jevling("j", look=(.7, -.3), opacity=t["shadow"]))
+    return svg(w, h, body, "Thanks for stopping by! Let's build something fun together.")
 
 
 # ── Project cards ─────────────────────────────────────────────────────────────
-def wrap(text, width):
-    words, lines, cur = text.split(), [], ""
-    for w in words:
-        if cur and len(cur) + 1 + len(w) > width:
-            lines.append(cur)
-            cur = w
-        else:
-            cur = f"{cur} {w}" if cur else w
-    return lines + [cur]
+def stage_art():
+    """A theatre curtain opening on a slide that plays."""
+    curtain = "#E8492F"
+    return (pill(-118, -196, 236, 146, 20, WHITE) + pill(-8, -52, 16, 48, 8, INK) + pill(-56, -14, 112, 14, 7, INK)
+            + f'<path d="M-22 -156 L28 -123 L-22 -90Z" fill="{CORAL}" stroke="{CORAL}" stroke-width="16" stroke-linejoin="round"/>'
+            + f'<path d="M-176 -236 L-84 -236 C-90 -150 -112 -96 -150 -70 L-150 0 L-176 0Z" fill="{curtain}" stroke="{curtain}" stroke-width="12" stroke-linejoin="round"/>'
+            + f'<path d="M176 -236 L84 -236 C90 -150 112 -96 150 -70 L150 0 L176 0Z" fill="{curtain}" stroke="{curtain}" stroke-width="12" stroke-linejoin="round"/>'
+            + pill(-166, -80, 38, 16, 8, YELLOW) + pill(128, -80, 38, 16, 8, YELLOW)
+            + pill(-196, -256, 392, 34, 17, YELLOW))
 
 
-def card(idx, p):
-    W, H, PAD, BAND = 600, 400, 12, 160
-    desc = wrap(p["desc"], 50)[:3]
-    dark_band = p["band"] in (BLUE, NAVY)
-    chips, cx = [], 32
-    for tag in p["tags"]:
-        w = len(tag) * 9.6 + 30
-        chips.append(f'<rect x="{cx}" y="334" width="{w:.0f}" height="36" rx="18" fill="{ICE}" stroke="{INK}" stroke-width="3.5"/>'
-                     f'<text x="{cx + w / 2:.0f}" y="358" text-anchor="middle" {F} font-weight="600" font-size="17" fill="{INK}">{escape(tag)}</text>')
-        cx += w + 10
-    desc_svg = "".join(f'<text x="32" y="{250 + k * 27}" {F} font-weight="500" font-size="20" fill="{SLATE}">{escape(l)}</text>'
-                       for k, l in enumerate(desc))
-    body = f'''<defs><clipPath id="c"><rect width="{W}" height="{H}" rx="26"/></clipPath>{halftone("d", WHITE if dark_band else BLUE, 0.16 if dark_band else 0.12)}</defs>
-<rect x="{PAD}" y="{PAD}" width="{W}" height="{H}" rx="26" fill="{INK}"/>
-<g clip-path="url(#c)"><rect width="{W}" height="{H}" fill="{WHITE}"/>
-<rect width="{W}" height="{BAND}" fill="{p["band"]}"/><rect width="{W}" height="{BAND}" fill="url(#d)"/>
-<rect y="{BAND - 3}" width="{W}" height="6" fill="{INK}"/>
-<g transform="translate({W / 2 + 40} {BAND / 2 + 8})">{ART[p["art"]]()}</g></g>
-<rect width="{W}" height="{H}" rx="26" fill="none" stroke="{INK}" stroke-width="6"/>
-<g transform="rotate(-6 70 46)">{sticker(30, 26, 84, 42, 21, WHITE, shadow=4, sw=4)}<text x="72" y="56" text-anchor="middle" {F} font-weight="700" font-size="24" fill="{INK}">#{idx + 1}</text></g>
-<g transform="translate({W - 62} 48)"><circle cx="3" cy="3" r="24" fill="{INK}"/><circle r="24" fill="{WHITE}" stroke="{INK}" stroke-width="4"/>
-<path d="M-8 8 L8 -8 M-5 -8 H8 V5" stroke="{INK}" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-<animateTransform attributeName="transform" type="translate" values="{W - 62} 48;{W - 58} 44;{W - 62} 48" dur="1.4s" repeatCount="indefinite"/></g>
-<text x="32" y="212" {F} font-weight="700" font-size="40" fill="{INK}">{escape(p["repo"])}</text>
-{desc_svg}
-{"".join(chips)}'''
-    return svg(W + PAD, H + PAD, body, f'{p["repo"]}: {p["desc"]}')
+def diagram_art(line):
+    """A code window whose parts turn into a diagram, with a token that travels along it."""
+    route = "M-74 -146 L-20 -146 C20 -146 20 -196 60 -196 L96 -196 M-20 -146 C20 -146 20 -76 60 -76 L96 -76"
+    token = "M-60 -146 L-20 -146 C20 -146 20 -196 60 -196 L96 -196"
+    return (f'<path d="{route}" fill="none" stroke="{line}" stroke-width="10" stroke-linecap="round"/>'
+            + pill(-196, -226, 136, 160, 22, INK)
+            + pill(-172, -196, 60, 14, 7, "#25D0FF") + pill(-172, -166, 88, 14, 7, YELLOW) + pill(-156, -136, 58, 14, 7, WHITE) + pill(-172, -106, 74, 14, 7, CORAL)
+            + pill(84, -232, 108, 72, 22, YELLOW) + pill(84, -112, 108, 72, 22, CORAL)
+            + f'<circle class="token" r="15" fill="{WHITE}" stroke="{line}" stroke-width="8" style="offset-path:path(\'{token}\')"/>')
 
 
-# ── Section titles ────────────────────────────────────────────────────────────
-def section_title(text, fill=BLUE, txt=WHITE):
-    w = int(len(text) * 25 + 120)
-    H, PAD = 84, 10
-    body = f'''<g transform="rotate(-1.5 {w / 2} 40)">{sticker(6, 10, w - 20, 64, 32, fill, shadow=7, sw=5)}
-{star(52, 42, 15, SKY if fill == BLUE else BLUE)}
-{otext(86, 56, text, 40, txt, sw=8 if txt == WHITE else 0, shadow=4 if txt == WHITE else 0)}</g>'''
-    return svg(w + PAD, H + PAD, body, text)
+def titi_card_art(t):
+    """Titi cheering, with what the app gives you: a like, a certificate cap and a gota."""
+    heart = "M0 22 C-34 0 -30 -26 -13 -26 C-5 -26 0 -20 0 -15 C0 -20 5 -26 13 -26 C30 -26 34 0 0 22Z"
+    drop = "M0 -40 C10 -18 30 -4 30 18 C30 38 16 48 0 48 C-16 48 -30 38 -30 18 C-30 -4 -10 -18 0 -40Z"
+    return (place(900, 372, .62, titi("cheer", "t", t["shadow"]))
+            + f'<g transform="translate(676 150) rotate(-8)">{pill(-52, -44, 104, 82, 28, WHITE)}<path d="M-26 28 L-30 58 L4 34Z" fill="{WHITE}" stroke="{WHITE}" stroke-width="8" stroke-linejoin="round"/><path d="{heart}" fill="{CORAL}"/></g>'
+            + f'<g transform="translate(1124 140) rotate(8)"><path d="M-34 6 L-34 32 C-20 46 20 46 34 32 L34 6Z" fill="#2F4FA8" stroke="#2F4FA8" stroke-width="8" stroke-linejoin="round"/>'
+              f'<path d="M0 -34 L66 -4 L0 26 L-66 -4Z" fill="#4C74E0" stroke="#4C74E0" stroke-width="12" stroke-linejoin="round"/><path d="M52 0 L52 40" stroke="{YELLOW}" stroke-width="9" stroke-linecap="round"/></g>'
+            + f'<g transform="translate(1160 296) scale(.9)"><path d="{drop}" fill="{CORAL}" stroke="{CORAL}" stroke-width="8" stroke-linejoin="round"/></g>')
 
 
-# ── Social buttons ────────────────────────────────────────────────────────────
-def button(label, icon, fill, txt):
-    w = len(label) * 15 + 110
-    icons = {
-        "linkedin": f'<rect x="-17" y="-17" width="34" height="34" rx="8" fill="{WHITE}" stroke="{INK}" stroke-width="3.5"/>'
-                    f'<text x="0" y="9" text-anchor="middle" {F} font-weight="700" font-size="22" fill="{BLUE}">in</text>',
-        "instagram": f'<rect x="-17" y="-17" width="34" height="34" rx="10" fill="{WHITE}" stroke="{INK}" stroke-width="3.5"/>'
-                     f'<circle r="8" fill="none" stroke="{INK}" stroke-width="3.5"/><circle cx="9" cy="-9" r="2.5" fill="{INK}"/>',
-        "pin": f'<path d="M0 17 C-14 2 -15 -4 -15 -6 A15 15 0 0 1 15 -6 C15 -4 14 2 0 17Z" fill="{WHITE}" stroke="{INK}" stroke-width="3.5" stroke-linejoin="round"/>'
-               f'<circle cy="-6" r="5" fill="{BLUE}" stroke="{INK}" stroke-width="3"/>',
-    }
-    body = f'''{sticker(4, 4, w, 60, 30, fill, shadow=6, sw=4.5)}
-<g transform="translate(44 34)">{icons[icon]}</g>
-<text x="76" y="44" {F} font-weight="700" font-size="26" fill="{txt}">{escape(label)}</text>'''
-    return svg(w + 14, 74, body, label)
+def card(p, mode, t):
+    wide = p.get("wide")
+    w, h = (1280, 440) if wide else (640, 380)
+    ground_y = 356 if wide else 296
+    band = p["band"][mode == "dark"]
+    shade = f'<rect y="{ground_y}" width="{w}" height="120" fill="#000" fill-opacity="{.07 if mode == "light" else .2}"/>'
+    body = panel("p", w, h, t, band, shade, radius=36)
+    if wide:
+        body += text(64, 210, p["name"], 150, t["text"], spacing=-3) + text(68, 280, p["tagline"], 40, t["text"], weight=700)
+        return svg(w, h, body + titi_card_art(t), f'{p["name"]}: {p["tagline"]}')
+    art = {
+        "bob": lambda: place(312, 322, .5, bob("b", look=(.8, .1), head=-4, arm_right=-122, opacity=t["shadow"])),
+        "jevling": lambda: place(320, 316, .92, jevling("j", "lean", "wide", look=(.9, -.4), tilt=6, opacity=t["shadow"])),
+        "stage": lambda: place(320, 312, .82, stage_art()),
+        "diagram": lambda: place(320, 336, .9, diagram_art("#7C3AED" if mode == "light" else "#B79BFF")),
+    }[p["art"]]()
+    # name and description are real text in the README, readable on a phone
+    return svg(w, h, body + art, p["name"])
 
 
-# ── Footer ────────────────────────────────────────────────────────────────────
-def footer():
-    W, H, PAD = 1200, 240, 12
-    body = f'''<defs><clipPath id="f"><rect width="{W}" height="{H}" rx="30"/></clipPath>{halftone("fd")}</defs>
-<rect x="{PAD}" y="{PAD}" width="{W}" height="{H}" rx="30" fill="{INK}"/>
-<g clip-path="url(#f)"><rect width="{W}" height="{H}" fill="{BLUE}"/><rect width="{W}" height="{H}" fill="url(#fd)"/>
-{cloud(300, 18, 0.5, 30, 10)}{cloud(930, 212, 0.6, -30, 9)}
-<rect y="{H - 34}" width="{W}" height="40" fill="{NAVY}" stroke="{INK}" stroke-width="5"/>
-{robot(150, 104, 0.68)}{blob(1060, 166, 0.85)}</g>
-<rect width="{W}" height="{H}" rx="30" fill="none" stroke="{INK}" stroke-width="6"/>
-{otext(W / 2, 112, "Thanks for stopping by!", 58, anchor="middle", sw=11, shadow=6)}
-{sticker(W / 2 - 230, 140, 460, 48, 24, WHITE, shadow=5, sw=4)}
-<text x="{W / 2}" y="173" text-anchor="middle" {F} font-weight="600" font-size="23" fill="{INK}">Let's build something fun together</text>
-{star(290, 160, 12, WHITE, 0.3)}{star(930, 50, 14, SKY, 0.8)}'''
-    return svg(W + PAD, H + PAD, body, "Thanks for stopping by! Let's build something fun together")
+# ── Toolbox, section titles and buttons ───────────────────────────────────────
+def toolbox(t, mode):
+    w, row = 1100, 70
+    h = row * len(TOOLBOX) + 116
+    tints = ["#FFD93D", "#8FC7FF", "#7FDDA8", "#FFA98A", "#C3A9FF"]
+    out = []
+    for i, (label, tools) in enumerate(TOOLBOX):
+        y = 36 + i * row
+        out.append(pill(40, y, 178, 54, 27, tints[i]) + text(129, y + 37, label, 29, INK, anchor="middle"))
+        x = 236
+        for tool in tools:
+            cw = text_width(tool, 29, 700) + 44
+            out.append(pill(x, y, cw, 54, 27, t["chip"]) + text(x + cw / 2, y + 37, tool, 29, t["text"], weight=700, anchor="middle"))
+            x += cw + 12
+    body = panel("p", w, h, t, t["panel"], f'<rect x="0" y="{h - 62}" width="{w}" height="80" fill="{t["ground"]}"/>', radius=36)
+    body += "".join(out) + place(960, h - 40, .52, bob("b", look=(-.9, .2), head=-5, opacity=t["shadow"]))
+    return svg(w, h, body, "Toolbox. " + ". ".join(f"{k}: {', '.join(v)}" for k, v in TOOLBOX))
+
+
+def section(txt, t):
+    size = 52
+    w = int(text_width(txt, size) + 16)
+    body = pill(4, 46, w - 8, 18, 9, t["box"] if t["box"] == YELLOW else YELLOW, 'fill-opacity=".9"' if t["text"] == INK else 'fill-opacity=".35"')
+    return svg(w, 72, body + text(8, 52, txt, size, t["text"]), txt)
+
+
+def button(name, label, t):
+    icon = {
+        "linkedin": pill(-20, -20, 40, 40, 11, "#2F6FE0") + pill(-11.5, -4, 6.5, 15, 3, WHITE) + f'<circle cx="-8.25" cy="-10" r="4" fill="{WHITE}"/>'
+                    + f'<path d="M0 8 L0 -1 M0 1 C0 -6 9.5 -6 9.5 1 L9.5 8" fill="none" stroke="{WHITE}" stroke-width="6" stroke-linecap="round"/>',
+        "instagram": pill(-20, -20, 40, 40, 12, "#E0457B") + f'<rect x="-12" y="-12" width="24" height="24" rx="8" fill="none" stroke="{WHITE}" stroke-width="4.5"/>'
+                     + f'<circle r="4.5" fill="none" stroke="{WHITE}" stroke-width="4"/>',
+    }[name]
+    w = int(text_width(label, 30) + 114)
+    body = (pill(4, 11, w - 8, 62, 31, t["edge"]) + pill(4, 4, w - 8, 62, 31, t["chip"], f'stroke="{t["edge"]}" stroke-width="5"')
+            + place(42, 35, 1, icon) + text(74, 45.5, label, 30, t["text"]))
+    return svg(w, 77, body, label)
 
 
 def main():
-    for old in [*OUT.glob("projects/*.svg"), *OUT.glob("titles/*.svg"), *OUT.glob("buttons/*.svg")]:
-        old.unlink()
-    for d in ("projects", "titles", "buttons"):
-        (OUT / d).mkdir(parents=True, exist_ok=True)
-    (OUT / "header.svg").write_text(header(), encoding="utf-8")
-    (OUT / "terminal.svg").write_text(terminal(), encoding="utf-8")
-    (OUT / "footer.svg").write_text(footer(), encoding="utf-8")
-    for i, p in enumerate(PROJECTS):
-        (OUT / "projects" / f'{p["repo"]}.svg').write_text(card(i, p), encoding="utf-8")
-    for name, text, fill, txt in [("projects", "My Projects", BLUE, WHITE), ("toolbox", "Toolbox", WHITE, INK), ("stats", "GitHub Stats", BLUE, WHITE)]:
-        (OUT / "titles" / f"{name}.svg").write_text(section_title(text, fill, txt), encoding="utf-8")
-    for name, label, icon, fill, txt in [("linkedin", "LinkedIn", "linkedin", BLUE, WHITE), ("instagram", "Instagram", "instagram", WHITE, INK)]:
-        (OUT / "buttons" / f"{name}.svg").write_text(button(label, icon, fill, txt), encoding="utf-8")
-    print("assets written to", OUT)
+    shutil.rmtree(OUT, ignore_errors=True)
+    total = 0
+    for mode, t in THEMES.items():
+        files = {"header": header(t), "footer": footer(t), "toolbox": toolbox(t, mode)}
+        files |= {f"project-{p['file']}": card(p, mode, t) for p in PROJECTS}
+        files |= {f"title-{k}": section(v, t) for k, v in SECTIONS.items()}
+        files |= {f"button-{k}": button(k, v, t) for k, v in BUTTONS.items()}
+        (OUT / mode).mkdir(parents=True)
+        for name, content in files.items():
+            (OUT / mode / f"{name}.svg").write_text(content, encoding="utf-8")
+            total += len(content.encode())
+        print(mode, len(files), "files")
+    print(f"assets written to {OUT} ({total // 1024} KB)")
 
 
 if __name__ == "__main__":
